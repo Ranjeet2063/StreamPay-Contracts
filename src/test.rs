@@ -1553,7 +1553,7 @@ fn test_upgrade_requires_admin_auth() {
         .upgrade(&new_wasm_hash);
 }
 
-// --- Emergency withdrawal tests --------------------------------------------
+// --- Emergency withdrawal & admin recovery tests -----------------------------
 
 #[test]
 fn test_emergency_withdraw_drains_active_stream_to_recipient() {
@@ -1562,9 +1562,11 @@ fn test_emergency_withdraw_drains_active_stream_to_recipient() {
         .contract
         .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
 
-    // Admin drains the stream at the midpoint before any normal withdrawal.
+    // Admin pauses, configures approved recovery treasury, and drains at midpoint.
     set_time(&s.env, 150);
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     let drained = s.contract.emergency_withdraw(&s.admin, &id, &treasury);
 
     // The full escrowed balance (nothing withdrawn yet) goes to treasury.
@@ -1581,6 +1583,8 @@ fn test_emergency_withdraw_marks_stream_cancelled() {
         .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
 
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     s.contract.emergency_withdraw(&s.admin, &id, &treasury);
 
     let stream = s.contract.get_stream(&id);
@@ -1596,6 +1600,8 @@ fn test_emergency_withdraw_decrements_total_supply() {
     assert_eq!(s.contract.get_total_supply(), 1_000);
 
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     s.contract.emergency_withdraw(&s.admin, &id, &treasury);
     assert_eq!(s.contract.get_total_supply(), 0);
 }
@@ -1614,6 +1620,8 @@ fn test_emergency_withdraw_drains_only_remainder_after_partial_withdrawal() {
 
     // Emergency withdrawal should only drain the remaining 500.
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     let drained = s.contract.emergency_withdraw(&s.admin, &id, &treasury);
 
     assert_eq!(drained, 500);
@@ -1626,6 +1634,8 @@ fn test_emergency_withdraw_drains_only_remainder_after_partial_withdrawal() {
 fn test_emergency_withdraw_fails_on_unknown_stream() {
     let s = setup();
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     let res = s.contract.try_emergency_withdraw(&s.admin, &99, &treasury);
     assert_eq!(res, Err(Ok(Error::StreamNotFound)));
 }
@@ -1644,6 +1654,8 @@ fn test_emergency_withdraw_fails_when_nothing_remains() {
 
     // Nothing is left to drain.
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     let res = s.contract.try_emergency_withdraw(&s.admin, &id, &treasury);
     assert_eq!(res, Err(Ok(Error::StreamAlreadySettled)));
 }
@@ -1660,6 +1672,8 @@ fn test_emergency_withdraw_fails_when_stream_already_cancelled_with_zero_balance
     s.contract.cancel(&id, &s.sender);
 
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     let res = s.contract.try_emergency_withdraw(&s.admin, &id, &treasury);
     assert_eq!(res, Err(Ok(Error::StreamAlreadySettled)));
 }
@@ -1673,6 +1687,8 @@ fn test_emergency_withdraw_requires_admin_auth() {
 
     let stranger = Address::generate(&s.env);
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
 
     // A non-admin caller must be rejected.
     let res = s.contract.try_emergency_withdraw(&stranger, &id, &treasury);
@@ -1687,6 +1703,8 @@ fn test_emergency_withdraw_emits_event() {
         .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
 
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     s.contract.emergency_withdraw(&s.admin, &id, &treasury);
 
     let events = contract_events(&s.env, &s.contract.address);
@@ -1715,9 +1733,12 @@ fn test_emergency_withdraw_blocks_subsequent_normal_withdraw() {
         .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
 
     let treasury = Address::generate(&s.env);
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    s.contract.pause(&s.admin);
     s.contract.emergency_withdraw(&s.admin, &id, &treasury);
+    s.contract.unpause(&s.admin);
 
-    // Stream is now Cancelled — normal withdraw must be rejected.
+    // Stream is now Cancelled — normal withdraw must be rejected even after unpause.
     set_time(&s.env, 200);
     let res = s.contract.try_withdraw(&id, &s.recipient);
     assert_eq!(res, Err(Ok(Error::AlreadyCancelled)));
@@ -1735,6 +1756,265 @@ fn test_emergency_withdraw_before_initialize_fails() {
     let treasury = Address::generate(&env);
     let res = contract.try_emergency_withdraw(&admin, &0, &treasury);
     assert_eq!(res, Err(Ok(Error::NotInitialized)));
+}
+
+#[test]
+fn test_emergency_withdraw_fails_when_unpaused_regression() {
+    let s = setup();
+    let id = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
+
+    // Regression: emergency withdrawal must fail while the contract is unpaused.
+    let res = s.contract.try_emergency_withdraw(&s.admin, &id, &s.sender);
+    assert_eq!(res, Err(Ok(Error::NotPaused)));
+    assert_eq!(s.contract.get_total_supply(), 1_000);
+    assert_eq!(s.contract.get_stream(&id).status, Status::Active);
+}
+
+#[test]
+fn test_emergency_withdraw_allows_stream_sender_and_recipient_without_treasury() {
+    let s = setup();
+    let id_sender = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &600, &100, &200);
+    let id_recip = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &400, &100, &200);
+
+    let sender_before = s.token.balance(&s.sender);
+    let recip_before = s.token.balance(&s.recipient);
+
+    s.contract.pause(&s.admin);
+    assert_eq!(
+        s.contract
+            .emergency_withdraw(&s.admin, &id_sender, &s.sender),
+        600
+    );
+    assert_eq!(
+        s.contract
+            .emergency_withdraw(&s.admin, &id_recip, &s.recipient),
+        400
+    );
+
+    assert_eq!(s.token.balance(&s.sender), sender_before + 600);
+    assert_eq!(s.token.balance(&s.recipient), recip_before + 400);
+    assert_eq!(s.contract.get_total_supply(), 0);
+    assert_eq!(s.token.balance(&s.contract.address), 0);
+}
+
+#[test]
+fn test_emergency_withdraw_rejects_unapproved_destination_and_self() {
+    let s = setup();
+    let id = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
+
+    let stranger = Address::generate(&s.env);
+    s.contract.pause(&s.admin);
+
+    assert_eq!(
+        s.contract.try_emergency_withdraw(&s.admin, &id, &stranger),
+        Err(Ok(Error::InvalidRecoveryDestination))
+    );
+    assert_eq!(
+        s.contract
+            .try_emergency_withdraw(&s.admin, &id, &s.contract.address),
+        Err(Ok(Error::InvalidRecoveryDestination))
+    );
+}
+
+#[test]
+fn test_emergency_withdraw_enforces_max_recovery_limit() {
+    let s = setup();
+    let id = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
+
+    s.contract.set_max_recovery_amount(&s.admin, &500);
+    assert_eq!(s.contract.get_max_recovery_amount(), 500);
+    s.contract.pause(&s.admin);
+
+    // Remaining is 1_000 > 500 cap, so emergency_withdraw must fail.
+    assert_eq!(
+        s.contract.try_emergency_withdraw(&s.admin, &id, &s.sender),
+        Err(Ok(Error::RecoveryLimitExceeded))
+    );
+
+    // Raising the cap to 1_000 allows the bounded emergency withdrawal.
+    s.contract.set_max_recovery_amount(&s.admin, &1_000);
+    assert_eq!(
+        s.contract.emergency_withdraw(&s.admin, &id, &s.sender),
+        1_000
+    );
+}
+
+#[test]
+fn test_pause_unpause_blocks_and_resumes_normal_operations() {
+    let s = setup();
+    let id = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
+    let stranger = Address::generate(&s.env);
+
+    assert!(!s.contract.is_paused());
+    assert_eq!(
+        s.contract.try_pause(&stranger),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(s.contract.try_unpause(&s.admin), Err(Ok(Error::NotPaused)));
+
+    s.contract.pause(&s.admin);
+    assert!(s.contract.is_paused());
+    assert_eq!(
+        s.contract.try_pause(&s.admin),
+        Err(Ok(Error::AlreadyPaused))
+    );
+
+    set_time(&s.env, 150);
+    assert_eq!(
+        s.contract
+            .try_create_stream(&s.sender, &s.recipient, &100, &200, &300),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        s.contract.try_top_up(&id, &s.sender, &100),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        s.contract.try_extend_stream(&id, &s.sender, &300),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        s.contract.try_withdraw(&id, &s.recipient),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        s.contract.try_cancel(&id, &s.sender),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    s.contract.unpause(&s.admin);
+    assert!(!s.contract.is_paused());
+    assert_eq!(s.contract.withdraw(&id, &s.recipient), 500);
+}
+
+#[test]
+fn test_recover_tokens_enforces_pause_role_destination_limit_and_supply_invariant() {
+    let s = setup();
+    let id = s
+        .contract
+        .create_stream(&s.sender, &s.recipient, &1_000, &100, &200);
+    let treasury = Address::generate(&s.env);
+    let stranger = Address::generate(&s.env);
+
+    // Send 250 excess primary tokens directly to the contract (not via stream).
+    s.token_admin.mint(&s.contract.address, &250);
+
+    // Create a second unrelated token and strand 400 units in the contract.
+    let other_token_admin = Address::generate(&s.env);
+    let other_token_id = s
+        .env
+        .register_stellar_asset_contract_v2(other_token_admin)
+        .address();
+    let other_token = StellarAssetClient::new(&s.env, &other_token_id);
+    let other_token_client = TokenClient::new(&s.env, &other_token_id);
+    other_token.mint(&s.contract.address, &400);
+
+    // Unpaused fails.
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &other_token_id, &treasury, &400),
+        Err(Ok(Error::NotPaused))
+    );
+
+    s.contract.pause(&s.admin);
+
+    // Missing recovery treasury fails.
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &other_token_id, &treasury, &400),
+        Err(Ok(Error::InvalidRecoveryDestination))
+    );
+
+    // Self-address treasury is rejected.
+    assert_eq!(
+        s.contract
+            .try_set_recovery_treasury(&s.admin, &s.contract.address),
+        Err(Ok(Error::InvalidRecoveryDestination))
+    );
+    s.contract.set_recovery_treasury(&s.admin, &treasury);
+    assert_eq!(s.contract.get_recovery_treasury(), Some(treasury.clone()));
+
+    // Non-admin fails.
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&stranger, &other_token_id, &treasury, &100),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Unapproved destination fails.
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &other_token_id, &stranger, &100),
+        Err(Ok(Error::InvalidRecoveryDestination))
+    );
+
+    // Invalid amount fails.
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &other_token_id, &treasury, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+
+    // Recovery cap enforced.
+    s.contract.set_max_recovery_amount(&s.admin, &300);
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &other_token_id, &treasury, &400),
+        Err(Ok(Error::RecoveryLimitExceeded))
+    );
+
+    // Primary token cannot dip into escrowed total_supply (1_000).
+    // Contract has 1_250 primary tokens (1_000 escrowed + 250 excess).
+    assert_eq!(
+        s.contract
+            .try_recover_tokens(&s.admin, &s.token.address, &treasury, &251),
+        Err(Ok(Error::InsufficientRecoverableBalance))
+    );
+    assert_eq!(
+        s.contract
+            .recover_tokens(&s.admin, &s.token.address, &treasury, &250),
+        250
+    );
+    assert_eq!(s.token.balance(&treasury), 250);
+    assert_eq!(s.token.balance(&s.contract.address), 1_000);
+    assert_eq!(s.contract.get_total_supply(), 1_000);
+
+    // Unrelated token can be recovered in bounded chunks and emits `recovered` event.
+    assert_eq!(
+        s.contract
+            .recover_tokens(&s.admin, &other_token_id, &treasury, &300),
+        300
+    );
+    let events = contract_events(&s.env, &s.contract.address);
+    let last = events.last().expect("expected recovered event");
+    let expected_topics = Vec::from_array(
+        &s.env,
+        [
+            Symbol::new(&s.env, "recovered").into_val(&s.env),
+            other_token_id.into_val(&s.env),
+        ],
+    );
+    assert_eq!(last.0, expected_topics);
+    assert_eq!(other_token_client.balance(&treasury), 300);
+    assert_eq!(other_token_client.balance(&s.contract.address), 100);
+
+    // Unpause and confirm original stream still settles cleanly.
+    s.contract.unpause(&s.admin);
+    set_time(&s.env, 200);
+    assert_eq!(s.contract.withdraw(&id, &s.recipient), 1_000);
+    assert_eq!(s.contract.get_total_supply(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1793,7 +2073,10 @@ fn test_withdraw_after_extend_pays_accrued_amount() {
 
     // The recipient withdraws immediately after the extension.
     let paid = s.contract.withdraw(&id, &s.recipient);
-    assert_eq!(paid, 500, "recipient should receive the 500 accrued pre-extension");
+    assert_eq!(
+        paid, 500,
+        "recipient should receive the 500 accrued pre-extension"
+    );
     assert_eq!(s.token.balance(&s.recipient), 500);
 }
 
@@ -1809,7 +2092,7 @@ fn test_vested_is_monotonic_across_extend() {
     let checkpoints: &[(u64, bool)] = &[
         (100, false), // before extension
         (130, false),
-        (150, true),  // extend at this point
+        (150, true), // extend at this point
         (170, false),
         (200, false),
         (250, false),
@@ -2049,7 +2332,13 @@ fn test_extend_updates_accrual_checkpoint_fields() {
     s.contract.extend_stream(&id, &s.sender, &300);
 
     let stream = s.contract.get_stream(&id);
-    assert_eq!(stream.accrued, 500, "accrued must be pinned to vested(150) = 500");
-    assert_eq!(stream.accrued_at, 150, "accrued_at must be the extension timestamp");
+    assert_eq!(
+        stream.accrued, 500,
+        "accrued must be pinned to vested(150) = 500"
+    );
+    assert_eq!(
+        stream.accrued_at, 150,
+        "accrued_at must be the extension timestamp"
+    );
     assert_eq!(stream.end, 300, "end must be updated");
 }

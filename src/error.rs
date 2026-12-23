@@ -45,4 +45,16 @@ pub enum Error {
     EmptyBatch = 19,
     /// The stream has no remaining balance to drain (already fully settled).
     StreamAlreadySettled = 20,
+    /// The contract is currently paused and this operation is blocked.
+    ContractPaused = 21,
+    /// The contract is already paused.
+    AlreadyPaused = 22,
+    /// The contract is not paused; emergency recovery requires the paused state.
+    NotPaused = 23,
+    /// The recovery or emergency withdrawal destination is not an approved target.
+    InvalidRecoveryDestination = 24,
+    /// The requested emergency withdrawal or recovery amount exceeds the configured limit.
+    RecoveryLimitExceeded = 25,
+    /// The contract does not hold enough unencumbered balance of the requested token to recover.
+    InsufficientRecoverableBalance = 26,
 }

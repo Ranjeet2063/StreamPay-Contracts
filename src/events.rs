@@ -113,3 +113,58 @@ pub fn emergency_withdrawn(env: &Env, id: u64, admin: &Address, recipient: &Addr
     env.events()
         .publish(topics, (admin.clone(), recipient.clone(), amount));
 }
+
+/// Publishes a `paused` event when the admin pauses the contract.
+pub fn contract_paused(env: &Env, admin: &Address) {
+    let topics = (symbol_short!("paused"),);
+    env.events()
+        .publish(topics, (admin.clone(), env.ledger().timestamp()));
+}
+
+/// Publishes an `unpaused` event when the admin unpauses the contract.
+pub fn contract_unpaused(env: &Env, admin: &Address) {
+    let topics = (symbol_short!("unpaused"),);
+    env.events()
+        .publish(topics, (admin.clone(), env.ledger().timestamp()));
+}
+
+/// Publishes a `rec_treas` event when the admin updates the recovery treasury.
+pub fn recovery_treasury_updated(
+    env: &Env,
+    admin: &Address,
+    old_treasury: &Option<Address>,
+    new_treasury: &Address,
+) {
+    let topics = (symbol_short!("rec_treas"),);
+    env.events().publish(
+        topics,
+        (admin.clone(), old_treasury.clone(), new_treasury.clone()),
+    );
+}
+
+/// Publishes a `rec_cap` event when the admin updates the max recovery amount.
+pub fn max_recovery_amount_updated(env: &Env, admin: &Address, old_cap: i128, new_cap: i128) {
+    let topics = (symbol_short!("rec_cap"),);
+    env.events()
+        .publish(topics, (admin.clone(), old_cap, new_cap));
+}
+
+/// Publishes a `recovered` event when the admin recovers stranded or excess tokens.
+pub fn tokens_recovered(
+    env: &Env,
+    token: &Address,
+    admin: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    let topics = (symbol_short!("recovered"), token.clone());
+    env.events().publish(
+        topics,
+        (
+            admin.clone(),
+            recipient.clone(),
+            amount,
+            env.ledger().timestamp(),
+        ),
+    );
+}

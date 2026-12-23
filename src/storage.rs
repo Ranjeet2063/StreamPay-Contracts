@@ -39,6 +39,12 @@ pub enum DataKey {
     /// The maximum value that `TotalSupply` may reach (instance).
     /// Set during `initialize` and adjustable by the admin afterwards.
     SupplyCap,
+    /// Whether the contract is currently paused (instance).
+    Paused,
+    /// Approved destination address for admin recovery / emergency withdrawal (instance).
+    RecoveryTreasury,
+    /// Maximum amount allowed per emergency withdrawal or recovery call (instance).
+    MaxRecoveryAmount,
     /// A stream stored by its id (persistent).
     Stream(u64),
 }
@@ -167,4 +173,48 @@ pub fn read_supply_cap(env: &Env) -> i128 {
 /// Writes the supply cap into instance storage.
 pub fn write_supply_cap(env: &Env, cap: i128) {
     env.storage().instance().set(&DataKey::SupplyCap, &cap);
+}
+
+// ---------------------------------------------------------------------------
+// Pause and emergency recovery helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if the contract is currently paused.
+pub fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+/// Sets the contract's paused state in instance storage.
+pub fn write_paused(env: &Env, paused: bool) {
+    env.storage().instance().set(&DataKey::Paused, &paused);
+}
+
+/// Returns the configured recovery treasury address, if one has been set.
+pub fn read_recovery_treasury(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::RecoveryTreasury)
+}
+
+/// Stores the approved recovery treasury address in instance storage.
+pub fn write_recovery_treasury(env: &Env, treasury: &Address) {
+    env.storage()
+        .instance()
+        .set(&DataKey::RecoveryTreasury, treasury);
+}
+
+/// Reads the maximum amount allowed per emergency withdrawal or recovery call.
+pub fn read_max_recovery_amount(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxRecoveryAmount)
+        .unwrap_or(i128::MAX)
+}
+
+/// Writes the maximum amount allowed per emergency withdrawal or recovery call.
+pub fn write_max_recovery_amount(env: &Env, max_amount: i128) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MaxRecoveryAmount, &max_amount);
 }

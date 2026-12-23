@@ -37,6 +37,14 @@ pub const MIN_VALID_AMOUNT: i128 = 1;
 /// be intentionally tightened by the admin.
 pub const DEFAULT_SUPPLY_CAP: i128 = i128::MAX;
 
+/// Default maximum amount allowed per emergency withdrawal or admin recovery
+/// operation.
+///
+/// Set to `i128::MAX` on initialization so the cap is non-blocking until
+/// explicitly tightened by the admin via
+/// [`crate::StreamPayContract::set_max_recovery_amount`].
+pub const DEFAULT_MAX_RECOVERY_AMOUNT: i128 = i128::MAX;
+
 /// Error variants returned when a proposed amount violates the contract's
 /// limits.
 ///

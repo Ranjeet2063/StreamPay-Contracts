@@ -51,7 +51,7 @@ contractmeta!(key = "version", val = "0.2.0");
 /// access through the crate root.
 pub use crate::constants::{ADMIN_TIMELOCK_DELAY, MIN_STREAM_AMOUNT};
 
-use crate::constants::{is_valid_amount, DEFAULT_SUPPLY_CAP};
+use crate::constants::{is_valid_amount, DEFAULT_MAX_RECOVERY_AMOUNT, DEFAULT_SUPPLY_CAP};
 
 /// The StreamPay contract type.
 #[contract]
@@ -72,6 +72,8 @@ impl StreamPayContract {
         storage::write_counter(&env, 0);
         storage::write_total_supply(&env, 0);
         storage::write_supply_cap(&env, DEFAULT_SUPPLY_CAP);
+        storage::write_paused(&env, false);
+        storage::write_max_recovery_amount(&env, DEFAULT_MAX_RECOVERY_AMOUNT);
         storage::extend_instance(&env);
         Ok(())
     }
@@ -270,6 +272,115 @@ impl StreamPayContract {
         Ok(())
     }
 
+    /// Pauses normal stream operations (`create_stream`, `top_up`, `extend_stream`,
+    /// `withdraw`, `cancel`) so emergency recovery can proceed safely.
+    ///
+    /// Only the current admin may pause the contract.
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        admin.require_auth();
+        if admin != storage::read_admin(&env) {
+            return Err(Error::Unauthorized);
+        }
+        if storage::is_paused(&env) {
+            return Err(Error::AlreadyPaused);
+        }
+
+        storage::write_paused(&env, true);
+        storage::extend_instance(&env);
+        events::contract_paused(&env, &admin);
+        Ok(())
+    }
+
+    /// Resumes normal stream operations after an emergency pause.
+    ///
+    /// Only the current admin may unpause the contract.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        admin.require_auth();
+        if admin != storage::read_admin(&env) {
+            return Err(Error::Unauthorized);
+        }
+        if !storage::is_paused(&env) {
+            return Err(Error::NotPaused);
+        }
+
+        storage::write_paused(&env, false);
+        storage::extend_instance(&env);
+        events::contract_unpaused(&env, &admin);
+        Ok(())
+    }
+
+    /// Returns `true` if the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        storage::is_paused(&env)
+    }
+
+    /// Sets the approved recovery treasury destination for `recover_tokens` and
+    /// `emergency_withdraw`.
+    ///
+    /// Rejects the contract's own address to prevent self-transfer traps.
+    pub fn set_recovery_treasury(env: Env, admin: Address, treasury: Address) -> Result<(), Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        admin.require_auth();
+        if admin != storage::read_admin(&env) {
+            return Err(Error::Unauthorized);
+        }
+        if treasury == env.current_contract_address() {
+            return Err(Error::InvalidRecoveryDestination);
+        }
+
+        let old_treasury = storage::read_recovery_treasury(&env);
+        storage::write_recovery_treasury(&env, &treasury);
+        storage::extend_instance(&env);
+        events::recovery_treasury_updated(&env, &admin, &old_treasury, &treasury);
+        Ok(())
+    }
+
+    /// Returns the configured recovery treasury address, if set.
+    pub fn get_recovery_treasury(env: Env) -> Result<Option<Address>, Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        Ok(storage::read_recovery_treasury(&env))
+    }
+
+    /// Sets the maximum amount allowed per `emergency_withdraw` or
+    /// `recover_tokens` call.
+    pub fn set_max_recovery_amount(
+        env: Env,
+        admin: Address,
+        max_amount: i128,
+    ) -> Result<(), Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        admin.require_auth();
+        if admin != storage::read_admin(&env) {
+            return Err(Error::Unauthorized);
+        }
+        if max_amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let old_cap = storage::read_max_recovery_amount(&env);
+        storage::write_max_recovery_amount(&env, max_amount);
+        storage::extend_instance(&env);
+        events::max_recovery_amount_updated(&env, &admin, old_cap, max_amount);
+        Ok(())
+    }
+
+    /// Returns the maximum amount allowed per emergency withdrawal or recovery call.
+    pub fn get_max_recovery_amount(env: Env) -> i128 {
+        storage::read_max_recovery_amount(&env)
+    }
+
     /// Returns the stream with the given `id`, or [`Error::StreamNotFound`].
     pub fn get_stream(env: Env, id: u64) -> Result<Stream, Error> {
         storage::read_stream(&env, id).ok_or(Error::StreamNotFound)
@@ -292,6 +403,9 @@ impl StreamPayContract {
     ) -> Result<u64, Error> {
         if !storage::has_admin(&env) {
             return Err(Error::NotInitialized);
+        }
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
         }
         sender.require_auth();
 
@@ -366,6 +480,9 @@ impl StreamPayContract {
         if !storage::has_admin(&env) {
             return Err(Error::NotInitialized);
         }
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         sender.require_auth();
         if requests.is_empty() {
             return Err(Error::EmptyBatch);
@@ -436,6 +553,9 @@ impl StreamPayContract {
     /// rate. Returns the stream's new total. Errors with
     /// [`Error::StreamNotActive`] if the stream is cancelled or completed.
     pub fn top_up(env: Env, id: u64, sender: Address, amount: i128) -> Result<i128, Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         sender.require_auth();
 
         if !is_valid_amount(amount) {
@@ -481,6 +601,9 @@ impl StreamPayContract {
     /// end, otherwise [`Error::InvalidTimeRange`] is returned. Errors with
     /// [`Error::StreamNotActive`] if the stream is cancelled or completed.
     pub fn extend_stream(env: Env, id: u64, sender: Address, new_end: u64) -> Result<(), Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         sender.require_auth();
 
         let mut stream = storage::read_stream(&env, id).ok_or(Error::StreamNotFound)?;
@@ -625,6 +748,9 @@ impl StreamPayContract {
     /// The `recipient` must authorize the call. Returns the amount transferred.
     /// Errors with [`Error::NothingToWithdraw`] when no funds are available.
     pub fn withdraw(env: Env, id: u64, recipient: Address) -> Result<i128, Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         recipient.require_auth();
 
         let mut stream = storage::read_stream(&env, id).ok_or(Error::StreamNotFound)?;
@@ -672,6 +798,9 @@ impl StreamPayContract {
     /// the call. At cancellation the recipient is paid the streamed-but-
     /// unwithdrawn portion and the sender is refunded the unstreamed remainder.
     pub fn cancel(env: Env, id: u64, caller: Address) -> Result<(), Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
         caller.require_auth();
 
         let mut stream = storage::read_stream(&env, id).ok_or(Error::StreamNotFound)?;
@@ -753,6 +882,9 @@ impl StreamPayContract {
         if admin != storage::read_admin(&env) {
             return Err(Error::Unauthorized);
         }
+        if !storage::is_paused(&env) {
+            return Err(Error::NotPaused);
+        }
 
         let mut stream = storage::read_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
 
@@ -766,24 +898,99 @@ impl StreamPayContract {
         if remaining <= 0 {
             return Err(Error::StreamAlreadySettled);
         }
+        if remaining > storage::read_max_recovery_amount(&env) {
+            return Err(Error::RecoveryLimitExceeded);
+        }
+
+        let contract_addr = env.current_contract_address();
+        if recipient == contract_addr {
+            return Err(Error::InvalidRecoveryDestination);
+        }
+        let is_approved_treasury = storage::read_recovery_treasury(&env)
+            .as_ref()
+            .is_some_and(|treasury| treasury == &recipient);
+        if recipient != stream.sender && recipient != stream.recipient && !is_approved_treasury {
+            return Err(Error::InvalidRecoveryDestination);
+        }
+
+        let supply = storage::read_total_supply(&env);
+        if remaining > supply {
+            return Err(Error::InsufficientRecoverableBalance);
+        }
+        let new_supply = supply.checked_sub(remaining).ok_or(Error::Overflow)?;
 
         // Mark the stream cancelled so normal paths reject further operations.
         stream.withdrawn = stream.total;
         stream.status = Status::Cancelled;
         storage::write_stream(&env, stream_id, &stream);
 
-        // Transfer the remaining balance to the admin-designated recipient.
+        // Transfer the remaining balance to the approved destination.
         let token = storage::read_token(&env);
         let client = token::Client::new(&env, &token);
-        client.transfer(&env.current_contract_address(), &recipient, &remaining);
+        client.transfer(&contract_addr, &recipient, &remaining);
 
         // Reflect the outflow in the global supply tracker.
-        let supply = storage::read_total_supply(&env);
-        let new_supply = supply.checked_sub(remaining).unwrap_or(0);
         storage::write_total_supply(&env, new_supply);
 
         storage::extend_instance(&env);
         events::emergency_withdrawn(&env, stream_id, &admin, &recipient, remaining);
         Ok(remaining)
+    }
+
+    /// Recovers stranded non-stream tokens or excess unencumbered stream tokens
+    /// to the configured recovery treasury while the contract is paused.
+    ///
+    /// For the primary streamed token, escrowed stream balances (`total_supply`)
+    /// are strictly protected and cannot be drained through this entrypoint.
+    pub fn recover_tokens(
+        env: Env,
+        admin: Address,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        admin.require_auth();
+        if admin != storage::read_admin(&env) {
+            return Err(Error::Unauthorized);
+        }
+        if !storage::is_paused(&env) {
+            return Err(Error::NotPaused);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if amount > storage::read_max_recovery_amount(&env) {
+            return Err(Error::RecoveryLimitExceeded);
+        }
+
+        let contract_addr = env.current_contract_address();
+        if recipient == contract_addr {
+            return Err(Error::InvalidRecoveryDestination);
+        }
+        let treasury =
+            storage::read_recovery_treasury(&env).ok_or(Error::InvalidRecoveryDestination)?;
+        if recipient != treasury {
+            return Err(Error::InvalidRecoveryDestination);
+        }
+
+        let client = token::Client::new(&env, &token);
+        let contract_balance = client.balance(&contract_addr);
+        let recoverable = if token == storage::read_token(&env) {
+            let escrowed = storage::read_total_supply(&env);
+            contract_balance.checked_sub(escrowed).unwrap_or(0)
+        } else {
+            contract_balance
+        };
+        if amount > recoverable {
+            return Err(Error::InsufficientRecoverableBalance);
+        }
+
+        client.transfer(&contract_addr, &recipient, &amount);
+        storage::extend_instance(&env);
+        events::tokens_recovered(&env, &token, &admin, &recipient, amount);
+        Ok(amount)
     }
 }
